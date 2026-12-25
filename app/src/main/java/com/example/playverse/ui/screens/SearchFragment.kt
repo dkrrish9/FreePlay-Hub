@@ -8,7 +8,9 @@ import android.view.View
 import android.view.ViewGroup
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.viewModels
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.navigation.fragment.findNavController
 import com.example.playverse.R
 import com.example.playverse.data.api.RetrofitClient
@@ -75,12 +77,21 @@ class SearchFragment : Fragment() {
     }
 
     private fun observeSearchResults() {
-        lifecycleScope.launch {
-            viewModel.searchResults.collectLatest { state ->
-                if (state is GameViewModel.UiState.Success) {
-                    binding.skeletonSearch.visibility = View.GONE
-                    binding.rvSearchResults.visibility = View.VISIBLE
-                    gameAdapter.submitList(state.data)
+        viewLifecycleOwner.lifecycleScope.launch {
+            viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                viewModel.searchResults.collectLatest { state ->
+                    when (state) {
+                        is GameViewModel.UiState.Loading -> Unit
+                        is GameViewModel.UiState.Success -> {
+                            binding.skeletonSearch.visibility = View.GONE
+                            binding.rvSearchResults.visibility = View.VISIBLE
+                            gameAdapter.submitList(state.data)
+                        }
+                        is GameViewModel.UiState.Error -> {
+                            binding.skeletonSearch.visibility = View.GONE
+                            binding.rvSearchResults.visibility = View.VISIBLE
+                        }
+                    }
                 }
             }
         }

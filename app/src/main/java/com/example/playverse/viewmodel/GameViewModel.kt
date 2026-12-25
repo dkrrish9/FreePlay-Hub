@@ -7,6 +7,7 @@ import com.example.playverse.data.local.FavoriteGame
 import com.example.playverse.data.model.Game
 import com.example.playverse.data.model.GameDetail
 import com.example.playverse.data.repository.GameRepository
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -30,6 +31,7 @@ class GameViewModel(private val repository: GameRepository) : ViewModel() {
     val recentSearches: StateFlow<List<String>> = _recentSearches.asStateFlow()
 
     private var currentQuery: String = ""
+    private var searchJob: Job? = null
 
     private val _gameDetail = MutableStateFlow<UiState<GameDetail>>(UiState.Loading)
     val gameDetail: StateFlow<UiState<GameDetail>> = _gameDetail.asStateFlow()
@@ -74,9 +76,14 @@ class GameViewModel(private val repository: GameRepository) : ViewModel() {
         onSearchQueryChanged(currentQuery, platform)
     }
 
+    fun clearSearchHistory() {
+        repository.clearRecentSearches()
+    }
+
     fun onSearchQueryChanged(query: String, platform: String? = _selectedPlatform.value) {
         currentQuery = query
-        viewModelScope.launch {
+        searchJob?.cancel()
+        searchJob = viewModelScope.launch {
             try {
                 if (query.isNotBlank()) {
                     delay(300)

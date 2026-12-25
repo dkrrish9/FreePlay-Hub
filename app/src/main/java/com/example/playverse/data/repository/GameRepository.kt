@@ -73,21 +73,21 @@ class GameRepository(
 
     private val recentSearches = mutableListOf<String>()
 
-    fun getRecentSearches(): List<String> = recentSearches
+    fun getRecentSearches(): List<String> = recentSearches.toList()
 
     fun recordRecentSearch(query: String) {
         val normalized = query.trim()
         if (normalized.length < 2) return
 
-        for (existing in recentSearches) {
-            if (existing.equals(normalized, ignoreCase = true)) {
-                recentSearches.remove(existing)
-            }
-        }
+        recentSearches.removeAll { it.equals(normalized, ignoreCase = true) }
         recentSearches.add(0, normalized)
         if (recentSearches.size > MAX_RECENT_SEARCHES) {
             recentSearches.removeAt(recentSearches.lastIndex)
         }
+    }
+
+    fun clearRecentSearches() {
+        recentSearches.clear()
     }
 
     fun filterGames(games: List<Game>, query: String, platform: String?): List<Game> {
