@@ -51,6 +51,7 @@ class SearchFragment : Fragment() {
         setupRecyclerView()
         setupSearch()
         observeViewModel()
+        observeSearchResults()
         
         viewModel.fetchAllGames()
     }
@@ -67,25 +68,21 @@ class SearchFragment : Fragment() {
         binding.etSearch.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
-                val query = s.toString()
-                filterGames(query)
+                viewModel.onSearchQueryChanged(s?.toString().orEmpty())
             }
             override fun afterTextChanged(s: Editable?) {}
         })
     }
 
-    private fun filterGames(query: String) {
-        val currentState = viewModel.games.value
-        if (currentState is GameViewModel.UiState.Success) {
-            val filteredList = if (query.isEmpty()) {
-                currentState.data
-            } else {
-                currentState.data.filter { 
-                    it.title.contains(query, ignoreCase = true) ||
-                    it.genre.contains(query, ignoreCase = true)
+    private fun observeSearchResults() {
+        lifecycleScope.launch {
+            viewModel.searchResults.collectLatest { state ->
+                if (state is GameViewModel.UiState.Success) {
+                    binding.skeletonSearch.visibility = View.GONE
+                    binding.rvSearchResults.visibility = View.VISIBLE
+                    gameAdapter.submitList(state.data)
                 }
             }
-            gameAdapter.submitList(filteredList)
         }
     }
 
@@ -100,9 +97,6 @@ class SearchFragment : Fragment() {
                     is GameViewModel.UiState.Success -> {
                         binding.skeletonSearch.visibility = View.GONE
                         binding.rvSearchResults.visibility = View.VISIBLE
-                        if (binding.etSearch.text.isNullOrEmpty()) {
-                            gameAdapter.submitList(state.data)
-                        }
                     }
                     is GameViewModel.UiState.Error -> {
                         binding.skeletonSearch.visibility = View.GONE
