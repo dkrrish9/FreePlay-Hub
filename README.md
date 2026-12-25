@@ -1,8 +1,8 @@
-# FreePlay Hub 🎮
+# FreePlay Hub 
 
 FreePlay Hub is an Android application built with Kotlin that serves as a platform for discovering free-to-play games using the FreeToGame API. The project follows the MVVM architecture and implements a Dark Glassmorphism design theme.
 
-## 📺 Demo Video
+## Demo Video
 
 You can watch the application walkthrough here: [Demo Video](https://drive.google.com/file/d/1wuxU2Y43u4iMEx5CpsYXD_8QLBgp6xn6/view?usp=drivesdk)
 
