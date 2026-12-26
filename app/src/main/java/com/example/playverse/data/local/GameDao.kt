@@ -20,6 +20,16 @@ interface GameDao {
     @Query("SELECT * FROM favorite_games WHERE id = :id")
     suspend fun getFavoriteById(id: Int): FavoriteGame?
 
+    @Transaction
+    suspend fun toggleFavorite(game: FavoriteGame) {
+        val existing = getFavoriteById(game.id)
+        if (existing != null) {
+            deleteFavorite(existing)
+        } else {
+            insertFavorite(game)
+        }
+    }
+
     // Caching
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertGames(games: List<CachedGame>)
