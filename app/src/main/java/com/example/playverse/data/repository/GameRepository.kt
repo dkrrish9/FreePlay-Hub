@@ -34,6 +34,8 @@ class GameRepository(
     suspend fun addFavorite(game: FavoriteGame) = dao.insertFavorite(game)
     
     suspend fun removeFavorite(game: FavoriteGame) = dao.deleteFavorite(game)
+
+    suspend fun toggleFavorite(game: FavoriteGame) = dao.toggleFavorite(game)
     
     fun isFavorite(id: Int): Flow<Boolean> = dao.isFavorite(id)
 

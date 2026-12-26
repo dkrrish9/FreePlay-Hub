@@ -89,20 +89,15 @@ class GameViewModel(private val repository: GameRepository) : ViewModel() {
 
     fun toggleFavorite(game: Game) {
         viewModelScope.launch {
-            val existing = favorites.value.firstOrNull { it.id == game.id }
-            if (existing != null) {
-                repository.removeFavorite(existing)
-            } else {
-                repository.addFavorite(
-                    FavoriteGame(
-                        id = game.id,
-                        title = game.title,
-                        thumbnail = game.thumbnail,
-                        genre = game.genre,
-                        platform = game.platform
-                    )
+            repository.toggleFavorite(
+                FavoriteGame(
+                    id = game.id,
+                    title = game.title,
+                    thumbnail = game.thumbnail,
+                    genre = game.genre,
+                    platform = game.platform
                 )
-            }
+            )
         }
     }
     
