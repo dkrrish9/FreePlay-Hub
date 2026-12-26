@@ -79,6 +79,7 @@ class GameViewModel(private val repository: GameRepository) : ViewModel() {
 
     fun clearSearchHistory() {
         repository.clearRecentSearches()
+        _recentSearches.value = repository.getRecentSearches()
     }
 
     fun onSearchQueryChanged(query: String, platform: String? = _selectedPlatform.value) {
