@@ -2,6 +2,7 @@ package com.example.playverse.collection
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -53,6 +54,7 @@ class CollectionViewModel(
 
     private val undoStack = ArrayDeque<UndoRecord>()
     private var activeCollectionId: String? = null
+    private var observeJob: Job? = null
     private var lastLoadedEntries: List<CollectionEntry> = emptyList()
 
     /**
@@ -77,7 +79,8 @@ class CollectionViewModel(
     fun applyFilter(filter: CollectionFilter) {
         val collectionId = activeCollectionId ?: return
         _uiState.value = _uiState.value.copy(filter = filter, errorMessage = null)
-        viewModelScope.launch {
+        observeJob?.cancel()
+        observeJob = viewModelScope.launch {
             repository.observeCollection(collectionId).collect { entries ->
                 lastLoadedEntries = entries
                 val visible = formatter.filterAndSort(entries, filter)
@@ -204,7 +207,12 @@ class CollectionViewModel(
             try {
                 val previous = record.previousEntry
                 if (previous != null) {
-                    repository.restoreEntry(previous)
+                    repository.restoreEntry(
+                        previous.copy(
+                            updatedAtMs = System.currentTimeMillis(),
+                            syncStatus = SyncStatus.PENDING_UPLOAD
+                        )
+                    )
                 } else {
                     repository.deleteEntry(record.targetEntryId)
                 }

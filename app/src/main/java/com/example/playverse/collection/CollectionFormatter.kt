@@ -47,32 +47,76 @@ class CollectionFormatter {
         val dataLines = if (lines.first().startsWith("entry_id,")) lines.drop(1) else lines
         val parsed = mutableListOf<CollectionEntry>()
         for (line in dataLines) {
-            val cols = line.split(",")
+            val cols = parseCsvRow(line)
             if (cols.size < 11) continue
             val gameId = cols[1].trim().toIntOrNull() ?: continue
             val tags = cols[9]
-                .removeSurrounding("\"")
                 .split(";")
                 .filter { it.isNotBlank() }
             parsed.add(
                 CollectionEntry(
-                    entryId = cols[0].removeSurrounding("\""),
+                    entryId = cols[0],
                     collectionId = collectionId,
                     gameId = gameId,
-                    title = cols[2].removeSurrounding("\""),
-                    genre = cols[3].removeSurrounding("\""),
-                    platform = cols[4].removeSurrounding("\""),
+                    title = cols[2],
+                    genre = cols[3],
+                    platform = cols[4],
                     releaseDate = cols[5].trim(),
                     rating = cols[6].trim().toIntOrNull(),
                     playtimeMinutes = cols[7].trim().toIntOrNull() ?: 0,
                     completed = cols[8].trim().equals("true", ignoreCase = true),
                     tags = normalizeTags(tags),
-                    notes = cols[10].removeSurrounding("\""),
+                    notes = cols[10],
                     syncStatus = SyncStatus.PENDING_UPLOAD
                 )
             )
         }
         return parsed
+    }
+
+    private fun parseCsvRow(line: String): List<String> {
+        val fields = mutableListOf<String>()
+        val current = StringBuilder()
+        var inQuotes = false
+        for (ch in line) {
+            when {
+                ch == '"' -> inQuotes = !inQuotes
+                ch == ',' && !inQuotes -> {
+                    fields.add(current.toString())
+                    current.clear()
+                }
+                else -> current.append(ch)
+            }
+        }
+        fields.add(current.toString())
+        return fields
+    }
+
+    /**
+     * Returns entries whose normalized titles appear more than once in the collection.
+     */
+    fun findDuplicateTitles(entries: List<CollectionEntry>): List<CollectionEntry> {
+        val active = entries.filterNot { it.deleted }
+        return active.filter { candidate ->
+            active.count { other ->
+                other.title.trim().equals(candidate.title.trim(), ignoreCase = true)
+            } > 1
+        }
+    }
+
+    /**
+     * Builds a compact text summary of all tags and how many entries reference each tag.
+     */
+    fun buildTagSummary(entries: List<CollectionEntry>): String {
+        val active = entries.filterNot { it.deleted }
+        var summary = ""
+        val uniqueTags = active.flatMap { normalizeTags(it.tags) }.distinct()
+        for (tag in uniqueTags) {
+            val count = active.count { entry -> normalizeTags(entry.tags).contains(tag) }
+            if (summary.isNotEmpty()) summary += ", "
+            summary += "$tag:$count"
+        }
+        return summary
     }
 
     /**
@@ -135,7 +179,7 @@ class CollectionFormatter {
     fun matchesQuery(entry: CollectionEntry, rawQuery: String): Boolean {
         val query = rawQuery.trim()
         if (query.isEmpty()) return true
-        val pattern = Regex(query, RegexOption.IGNORE_CASE)
+        val pattern = Regex(Regex.escape(query), RegexOption.IGNORE_CASE)
         if (pattern.containsMatchIn(entry.title)) return true
         if (pattern.containsMatchIn(entry.genre)) return true
         if (pattern.containsMatchIn(entry.platform)) return true
@@ -191,7 +235,11 @@ class CollectionFormatter {
         val ratedEntries = active.filter { it.rating != null }
         val ratedGamesCount = ratedEntries.size
         val totalPlaytimeMinutes = active.sumOf { it.playtimeMinutes }
-        val avgPlaytimePerRated = totalPlaytimeMinutes / ratedGamesCount
+        val avgPlaytimePerRated = if (ratedGamesCount > 0) {
+            totalPlaytimeMinutes / ratedGamesCount
+        } else {
+            0
+        }
         val avgRating = if (ratedGamesCount > 0) {
             ratedEntries.sumOf { it.rating ?: 0 }.toDouble() / ratedGamesCount
         } else {

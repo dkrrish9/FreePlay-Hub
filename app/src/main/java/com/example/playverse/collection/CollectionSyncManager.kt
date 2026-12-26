@@ -150,7 +150,7 @@ class CollectionSyncManager(
             val page = pullPageWithRetry(collectionId, cursor)
             if (page.items.isEmpty()) break
             collected.addAll(page.items)
-            cursor = page.nextCursor
+            cursor = page.nextCursor ?: break
         }
         return collected
     }
@@ -160,11 +160,11 @@ class CollectionSyncManager(
         cursor: String?
     ): RemoteSyncPage {
         var attempt = 0
-        var lastError: IOException? = null
+        var lastError: Exception? = null
         while (attempt <= maxRetries) {
             try {
                 return remoteApi.pullEntriesPage(collectionId, cursor, pageSize)
-            } catch (e: IOException) {
+            } catch (e: Exception) {
                 lastError = e
                 if (attempt == maxRetries) break
                 val delayMs = baseBackoffMs * (1L shl attempt)
