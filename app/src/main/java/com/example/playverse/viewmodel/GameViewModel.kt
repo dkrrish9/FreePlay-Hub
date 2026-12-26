@@ -7,6 +7,9 @@ import com.example.playverse.data.local.FavoriteGame
 import com.example.playverse.data.model.Game
 import com.example.playverse.data.model.GameDetail
 import com.example.playverse.data.repository.GameRepository
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -18,6 +21,18 @@ class GameViewModel(private val repository: GameRepository) : ViewModel() {
 
     private val _games = MutableStateFlow<UiState<List<Game>>>(UiState.Loading)
     val games: StateFlow<UiState<List<Game>>> = _games.asStateFlow()
+
+    private val _searchResults = MutableStateFlow<UiState<List<Game>>>(UiState.Loading)
+    val searchResults: StateFlow<UiState<List<Game>>> = _searchResults.asStateFlow()
+
+    private val _selectedPlatform = MutableStateFlow<String?>(null)
+    val selectedPlatform: StateFlow<String?> = _selectedPlatform.asStateFlow()
+
+    private val _recentSearches = MutableStateFlow<List<String>>(emptyList())
+    val recentSearches: StateFlow<List<String>> = _recentSearches.asStateFlow()
+
+    private var currentQuery: String = ""
+    private var searchJob: Job? = null
 
     private val _gameDetail = MutableStateFlow<UiState<GameDetail>>(UiState.Loading)
     val gameDetail: StateFlow<UiState<GameDetail>> = _gameDetail.asStateFlow()
@@ -31,6 +46,7 @@ class GameViewModel(private val repository: GameRepository) : ViewModel() {
             repository.getCachedGames().collect { cachedGames ->
                 if (cachedGames.isNotEmpty() && _games.value is UiState.Loading) {
                     _games.value = UiState.Success(cachedGames)
+                    onSearchQueryChanged(currentQuery)
                 }
             }
         }
@@ -41,6 +57,7 @@ class GameViewModel(private val repository: GameRepository) : ViewModel() {
                 if (response.isSuccessful) {
                     val games = response.body() ?: emptyList()
                     _games.value = UiState.Success(games)
+                    onSearchQueryChanged(currentQuery)
                     repository.refreshCache(games) // Save to local DB
                 } else {
                     if (_games.value !is UiState.Success) {
@@ -51,6 +68,41 @@ class GameViewModel(private val repository: GameRepository) : ViewModel() {
                 if (_games.value !is UiState.Success) {
                     _games.value = UiState.Error(e.message ?: "Unknown Error")
                 }
+            }
+        }
+    }
+
+    fun setPlatformFilter(platform: String?) {
+        _selectedPlatform.value = platform
+        onSearchQueryChanged(currentQuery, platform)
+    }
+
+    fun clearSearchHistory() {
+        repository.clearRecentSearches()
+        _recentSearches.value = repository.getRecentSearches()
+    }
+
+    fun onSearchQueryChanged(query: String, platform: String? = _selectedPlatform.value) {
+        currentQuery = query
+        searchJob?.cancel()
+        searchJob = viewModelScope.launch {
+            try {
+                if (query.isNotBlank()) {
+                    delay(300)
+                }
+                val state = _games.value
+                if (state is UiState.Success) {
+                    val filtered = repository.filterGames(state.data, query, platform)
+                    _searchResults.value = UiState.Success(filtered)
+                    if (query.trim().length >= 3) {
+                        repository.recordRecentSearch(query)
+                        _recentSearches.value = repository.getRecentSearches()
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _searchResults.value = UiState.Error(e.message ?: "Search failed")
             }
         }
     }

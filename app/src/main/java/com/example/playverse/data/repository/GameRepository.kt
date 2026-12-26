@@ -70,4 +70,40 @@ class GameRepository(
         }
         dao.insertGames(cachedGames)
     }
+
+    private val recentSearches = mutableListOf<String>()
+
+    fun getRecentSearches(): List<String> = recentSearches.toList()
+
+    fun recordRecentSearch(query: String) {
+        val normalized = query.trim()
+        if (normalized.length < 2) return
+
+        recentSearches.removeAll { it.equals(normalized, ignoreCase = true) }
+        recentSearches.add(0, normalized)
+        if (recentSearches.size > MAX_RECENT_SEARCHES) {
+            recentSearches.removeAt(recentSearches.lastIndex)
+        }
+    }
+
+    fun clearRecentSearches() {
+        recentSearches.clear()
+    }
+
+    fun filterGames(games: List<Game>, query: String, platform: String?): List<Game> {
+        val trimmed = query.trim()
+        return games.filter { game ->
+            val matchesQuery = trimmed.isEmpty() ||
+                game.title.contains(trimmed, ignoreCase = true) ||
+                game.genre.contains(trimmed, ignoreCase = true) ||
+                game.shortDescription.contains(trimmed, ignoreCase = true)
+            val matchesPlatform = platform.isNullOrBlank() ||
+                game.platform.contains(platform, ignoreCase = true)
+            matchesQuery && matchesPlatform
+        }
+    }
+
+    companion object {
+        private const val MAX_RECENT_SEARCHES = 8
+    }
 }

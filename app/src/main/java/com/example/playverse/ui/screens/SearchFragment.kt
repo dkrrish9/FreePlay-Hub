@@ -8,7 +8,9 @@ import android.view.View
 import android.view.ViewGroup
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.viewModels
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.navigation.fragment.findNavController
 import com.example.playverse.R
 import com.example.playverse.data.api.RetrofitClient
@@ -51,6 +53,7 @@ class SearchFragment : Fragment() {
         setupRecyclerView()
         setupSearch()
         observeViewModel()
+        observeSearchResults()
         
         viewModel.fetchAllGames()
     }
@@ -67,25 +70,30 @@ class SearchFragment : Fragment() {
         binding.etSearch.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
-                val query = s.toString()
-                filterGames(query)
+                viewModel.onSearchQueryChanged(s?.toString().orEmpty())
             }
             override fun afterTextChanged(s: Editable?) {}
         })
     }
 
-    private fun filterGames(query: String) {
-        val currentState = viewModel.games.value
-        if (currentState is GameViewModel.UiState.Success) {
-            val filteredList = if (query.isEmpty()) {
-                currentState.data
-            } else {
-                currentState.data.filter { 
-                    it.title.contains(query, ignoreCase = true) ||
-                    it.genre.contains(query, ignoreCase = true)
+    private fun observeSearchResults() {
+        viewLifecycleOwner.lifecycleScope.launch {
+            viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                viewModel.searchResults.collectLatest { state ->
+                    when (state) {
+                        is GameViewModel.UiState.Loading -> Unit
+                        is GameViewModel.UiState.Success -> {
+                            binding.skeletonSearch.visibility = View.GONE
+                            binding.rvSearchResults.visibility = View.VISIBLE
+                            gameAdapter.submitList(state.data)
+                        }
+                        is GameViewModel.UiState.Error -> {
+                            binding.skeletonSearch.visibility = View.GONE
+                            binding.rvSearchResults.visibility = View.VISIBLE
+                        }
+                    }
                 }
             }
-            gameAdapter.submitList(filteredList)
         }
     }
 
@@ -100,9 +108,6 @@ class SearchFragment : Fragment() {
                     is GameViewModel.UiState.Success -> {
                         binding.skeletonSearch.visibility = View.GONE
                         binding.rvSearchResults.visibility = View.VISIBLE
-                        if (binding.etSearch.text.isNullOrEmpty()) {
-                            gameAdapter.submitList(state.data)
-                        }
                     }
                     is GameViewModel.UiState.Error -> {
                         binding.skeletonSearch.visibility = View.GONE
