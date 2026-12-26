@@ -7,6 +7,7 @@ import com.example.playverse.data.local.FavoriteGame
 import com.example.playverse.data.model.Game
 import com.example.playverse.data.model.GameDetail
 import com.example.playverse.data.repository.GameRepository
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -97,6 +98,8 @@ class GameViewModel(private val repository: GameRepository) : ViewModel() {
                         _recentSearches.value = repository.getRecentSearches()
                     }
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 _searchResults.value = UiState.Error(e.message ?: "Search failed")
             }
