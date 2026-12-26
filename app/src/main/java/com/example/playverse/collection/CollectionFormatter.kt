@@ -35,19 +35,17 @@ class CollectionFormatter {
     }
 
     /**
-     * Parses CSV lines produced by [exportToCsv] into [CollectionEntry] items.
+     * Parses CSV text produced by [exportToCsv] into [CollectionEntry] items.
      */
     fun importFromCsv(collectionId: String, csvContent: String): List<CollectionEntry> {
-        val lines = csvContent.lineSequence()
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-            .toList()
-        if (lines.isEmpty()) return emptyList()
+        val rows = parseCsvRows(csvContent)
+        if (rows.isEmpty()) return emptyList()
 
-        val dataLines = if (lines.first().startsWith("entry_id,")) lines.drop(1) else lines
+        val hasHeader = rows.first().firstOrNull()?.trim() == "entry_id" &&
+            rows.first().getOrNull(1)?.trim() == "game_id"
+        val dataRows = if (hasHeader) rows.drop(1) else rows
         val parsed = mutableListOf<CollectionEntry>()
-        for (line in dataLines) {
-            val cols = parseCsvRow(line)
+        for (cols in dataRows) {
             if (cols.size < 11) continue
             val gameId = cols[1].trim().toIntOrNull() ?: continue
             val tags = cols[9]
@@ -74,22 +72,47 @@ class CollectionFormatter {
         return parsed
     }
 
-    private fun parseCsvRow(line: String): List<String> {
+    private fun parseCsvRows(content: String): List<List<String>> {
+        val rows = mutableListOf<List<String>>()
         val fields = mutableListOf<String>()
         val current = StringBuilder()
         var inQuotes = false
-        for (ch in line) {
+        var i = 0
+        while (i < content.length) {
+            val ch = content[i]
             when {
-                ch == '"' -> inQuotes = !inQuotes
+                ch == '"' -> {
+                    if (inQuotes && i + 1 < content.length && content[i + 1] == '"') {
+                        current.append('"')
+                        i++
+                    } else {
+                        inQuotes = !inQuotes
+                    }
+                }
                 ch == ',' && !inQuotes -> {
                     fields.add(current.toString())
                     current.clear()
                 }
+                (ch == '\n' || ch == '\r') && !inQuotes -> {
+                    if (ch == '\r' && i + 1 < content.length && content[i + 1] == '\n') i++
+                    fields.add(current.toString())
+                    current.clear()
+                    if (fields.any { it.isNotEmpty() }) {
+                        rows.add(fields.toList())
+                    }
+                    fields.clear()
+                }
                 else -> current.append(ch)
             }
+            i++
         }
-        fields.add(current.toString())
-        return fields
+        if (current.isNotEmpty() || fields.isNotEmpty()) {
+            fields.add(current.toString())
+            if (fields.any { it.isNotEmpty() }) {
+                rows.add(fields.toList())
+            }
+        }
+        return rows
     }
 
     /**
@@ -97,26 +120,22 @@ class CollectionFormatter {
      */
     fun findDuplicateTitles(entries: List<CollectionEntry>): List<CollectionEntry> {
         val active = entries.filterNot { it.deleted }
-        return active.filter { candidate ->
-            active.count { other ->
-                other.title.trim().equals(candidate.title.trim(), ignoreCase = true)
-            } > 1
-        }
+        val counts = active.groupingBy { it.title.trim().lowercase(Locale.ROOT) }.eachCount()
+        return active.filter { (counts[it.title.trim().lowercase(Locale.ROOT)] ?: 0) > 1 }
     }
 
     /**
      * Builds a compact text summary of all tags and how many entries reference each tag.
      */
     fun buildTagSummary(entries: List<CollectionEntry>): String {
-        val active = entries.filterNot { it.deleted }
-        var summary = ""
-        val uniqueTags = active.flatMap { normalizeTags(it.tags) }.distinct()
-        for (tag in uniqueTags) {
-            val count = active.count { entry -> normalizeTags(entry.tags).contains(tag) }
-            if (summary.isNotEmpty()) summary += ", "
-            summary += "$tag:$count"
+        val counts = LinkedHashMap<String, Int>()
+        for (entry in entries) {
+            if (entry.deleted) continue
+            for (tag in normalizeTags(entry.tags)) {
+                counts[tag] = (counts[tag] ?: 0) + 1
+            }
         }
-        return summary
+        return counts.entries.joinToString(", ") { "${it.key}:${it.value}" }
     }
 
     /**
@@ -272,7 +291,7 @@ class CollectionFormatter {
     }
 
     private fun escapeCsv(value: String): String {
-        val needsQuotes = value.contains(',') || value.contains('"') || value.contains('\n')
+        val needsQuotes = value.contains(',') || value.contains('"') || value.contains('\n') || value.contains('\r')
         return if (needsQuotes) {
             "\"${value.replace("\"", "\"\"")}\""
         } else {

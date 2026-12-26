@@ -207,9 +207,13 @@ class CollectionViewModel(
             try {
                 val previous = record.previousEntry
                 if (previous != null) {
+                    val currentVersion = lastLoadedEntries
+                        .firstOrNull { it.entryId == previous.entryId }
+                        ?.version ?: previous.version
                     repository.restoreEntry(
                         previous.copy(
                             updatedAtMs = System.currentTimeMillis(),
+                            version = maxOf(previous.version, currentVersion) + 1L,
                             syncStatus = SyncStatus.PENDING_UPLOAD
                         )
                     )
@@ -217,7 +221,9 @@ class CollectionViewModel(
                     repository.deleteEntry(record.targetEntryId)
                 }
             } catch (e: Exception) {
+                undoStack.addFirst(record)
                 _uiState.value = _uiState.value.copy(
+                    canUndo = undoStack.isNotEmpty(),
                     errorMessage = e.message ?: "Undo failed"
                 )
             }

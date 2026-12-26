@@ -4,7 +4,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Storage contract used by [CollectionSyncManager] to persist local collection changes.
@@ -44,8 +46,8 @@ class CollectionSyncManager(
     private val _activeSyncs = MutableStateFlow<Set<String>>(emptySet())
     val activeSyncs: StateFlow<Set<String>> = _activeSyncs.asStateFlow()
 
-    private val inFlight = mutableMapOf<String, Long>()
-    private val retryCounts = mutableMapOf<String, Int>()
+    private val inFlight = ConcurrentHashMap<String, Long>()
+    private val retryCounts = ConcurrentHashMap<String, Int>()
 
     /**
      * Synchronizes local pending changes for [collectionId] and pulls remote updates.
@@ -55,7 +57,7 @@ class CollectionSyncManager(
         strategy: ConflictResolution = defaultStrategy
     ): SyncResult {
         val startedAt = System.currentTimeMillis()
-        if (inFlight.containsKey(collectionId)) {
+        if (inFlight.putIfAbsent(collectionId, startedAt) != null) {
             return SyncResult(
                 collectionId = collectionId,
                 pushedCount = 0,
@@ -66,7 +68,6 @@ class CollectionSyncManager(
             )
         }
 
-        inFlight[collectionId] = startedAt
         _activeSyncs.value = inFlight.keys.toSet()
 
         var pushedCount = 0
@@ -160,11 +161,11 @@ class CollectionSyncManager(
         cursor: String?
     ): RemoteSyncPage {
         var attempt = 0
-        var lastError: Exception? = null
+        var lastError: IOException? = null
         while (attempt <= maxRetries) {
             try {
                 return remoteApi.pullEntriesPage(collectionId, cursor, pageSize)
-            } catch (e: Exception) {
+            } catch (e: IOException) {
                 lastError = e
                 if (attempt == maxRetries) break
                 val delayMs = baseBackoffMs * (1L shl attempt)
@@ -259,9 +260,7 @@ class CollectionSyncManager(
     }
 
     private fun updateResult(result: SyncResult) {
-        val next = _syncResults.value.toMutableMap()
-        next[result.collectionId] = result
-        _syncResults.value = next
+        _syncResults.update { current -> current + (result.collectionId to result) }
     }
 
     private data class MergeOutcome(
