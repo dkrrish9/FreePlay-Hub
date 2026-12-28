@@ -1,12 +1,18 @@
 package com.example.playverse.reminder
 
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Immutable UI state rendered by the play-later reminder sheet.
@@ -27,43 +33,101 @@ data class ReminderUiState(
  * Coordinates UI state, draft note editing, scheduling, and cancellation for game reminders.
  */
 class PlayReminderViewModel(
-    private val reminderManager: PlayReminderManager
+    private val reminderManager: PlayReminderManager,
+    private val savedStateHandle: SavedStateHandle = SavedStateHandle()
 ) : ViewModel() {
 
-    private val _uiState = MutableStateFlow(ReminderUiState())
+    private var activeGameId: Int?
+        get() = savedStateHandle[KEY_GAME_ID]
+        set(value) {
+            savedStateHandle[KEY_GAME_ID] = value
+        }
+
+    private var activeGameTitle: String
+        get() = savedStateHandle[KEY_GAME_TITLE] ?: ""
+        set(value) {
+            savedStateHandle[KEY_GAME_TITLE] = value
+        }
+
+    private var draftNote: String
+        get() = savedStateHandle[KEY_DRAFT_NOTE] ?: ""
+        set(value) {
+            savedStateHandle[KEY_DRAFT_NOTE] = value
+        }
+
+    private val initialPreset: ReminderPreset = savedStateHandle.get<String>(KEY_SELECTED_PRESET)
+        ?.let { name -> ReminderPreset.entries.firstOrNull { it.name == name } }
+        ?: ReminderPreset.TONIGHT
+
+    private val _uiState = MutableStateFlow(
+        ReminderUiState(
+            selectedGameId = activeGameId,
+            selectedGameTitle = activeGameTitle,
+            selectedPreset = initialPreset,
+            draftNote = draftNote
+        )
+    )
     val uiState: StateFlow<ReminderUiState> = _uiState.asStateFlow()
 
-    private var activeGameId: Int? = null
-    private var activeGameTitle: String = ""
-    private var draftNote: String = ""
+    private var loadJob: Job? = null
+    private var saveJob: Job? = null
 
     /**
      * Initializes the reminder sheet for the selected game and loads upcoming reminders.
      */
     fun openForGame(gameId: Int, gameTitle: String) {
+        if (activeGameId != gameId) {
+            draftNote = ""
+        }
         activeGameId = gameId
         activeGameTitle = gameTitle
-        val existing = reminderManager.loadAll()
-        val duplicates = reminderManager.findDuplicateGameReminders(existing)
-        _uiState.value = _uiState.value.copy(
-            selectedGameId = gameId,
-            selectedGameTitle = gameTitle,
-            draftNote = draftNote,
-            upcomingReminders = existing,
-            duplicateCount = duplicates.size,
-            confirmationMessage = null,
-            errorMessage = null
-        )
+
+        _uiState.update {
+            it.copy(
+                selectedGameId = gameId,
+                selectedGameTitle = gameTitle,
+                draftNote = draftNote,
+                confirmationMessage = null,
+                errorMessage = null
+            )
+        }
+
+        loadJob?.cancel()
+        loadJob = viewModelScope.launch {
+            try {
+                val (existing, duplicates) = withContext(Dispatchers.IO) {
+                    val all = reminderManager.loadAll()
+                    all to reminderManager.findDuplicateGameReminders(all)
+                }
+                _uiState.update {
+                    it.copy(
+                        upcomingReminders = existing,
+                        duplicateCount = duplicates.size
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        errorMessage = e.message ?: "Could not load reminders"
+                    )
+                }
+            }
+        }
     }
 
     /**
      * Updates the selected preset delay for the upcoming reminder.
      */
     fun selectPreset(preset: ReminderPreset) {
-        _uiState.value = _uiState.value.copy(
-            selectedPreset = preset,
-            errorMessage = null
-        )
+        savedStateHandle[KEY_SELECTED_PRESET] = preset.name
+        _uiState.update {
+            it.copy(
+                selectedPreset = preset,
+                errorMessage = null
+            )
+        }
     }
 
     /**
@@ -71,7 +135,7 @@ class PlayReminderViewModel(
      */
     fun updateDraftNote(note: String) {
         draftNote = note.take(MAX_NOTE_LENGTH)
-        _uiState.value = _uiState.value.copy(draftNote = draftNote)
+        _uiState.update { it.copy(draftNote = draftNote) }
     }
 
     /**
@@ -83,13 +147,16 @@ class PlayReminderViewModel(
         val preset = _uiState.value.selectedPreset
         val noteToSave = draftNote.trim()
 
-        _uiState.value = _uiState.value.copy(
-            isSaving = true,
-            confirmationMessage = null,
-            errorMessage = null
-        )
+        saveJob?.cancel()
+        _uiState.update {
+            it.copy(
+                isSaving = true,
+                confirmationMessage = null,
+                errorMessage = null
+            )
+        }
 
-        viewModelScope.launch {
+        saveJob = viewModelScope.launch {
             try {
                 // Brief debounce before committing rapid preset/note taps
                 delay(SAVE_DEBOUNCE_MS)
@@ -99,22 +166,33 @@ class PlayReminderViewModel(
                     triggerAtMs = System.currentTimeMillis() + preset.offsetMs,
                     note = noteToSave
                 )
-                reminderManager.schedule(reminder)
-                val refreshed = reminderManager.loadAll()
-                val duplicates = reminderManager.findDuplicateGameReminders(refreshed)
-                draftNote = ""
-                _uiState.value = _uiState.value.copy(
-                    draftNote = "",
-                    upcomingReminders = refreshed,
-                    duplicateCount = duplicates.size,
-                    isSaving = false,
-                    confirmationMessage = "Reminder set for $gameTitle (${preset.label})"
-                )
+                val (refreshed, duplicates) = withContext(Dispatchers.IO) {
+                    reminderManager.schedule(reminder)
+                    val all = reminderManager.loadAll()
+                    all to reminderManager.findDuplicateGameReminders(all)
+                }
+                val shouldClearDraft = activeGameId == gameId && draftNote.trim() == noteToSave
+                if (shouldClearDraft) {
+                    draftNote = ""
+                }
+                _uiState.update {
+                    it.copy(
+                        draftNote = if (shouldClearDraft) "" else it.draftNote,
+                        upcomingReminders = refreshed,
+                        duplicateCount = duplicates.size,
+                        isSaving = false,
+                        confirmationMessage = "Reminder set for $gameTitle (${preset.label})"
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                _uiState.value = _uiState.value.copy(
-                    isSaving = false,
-                    errorMessage = e.message ?: "Could not schedule reminder"
-                )
+                _uiState.update {
+                    it.copy(
+                        isSaving = false,
+                        errorMessage = e.message ?: "Could not schedule reminder"
+                    )
+                }
             }
         }
     }
@@ -125,18 +203,27 @@ class PlayReminderViewModel(
     fun cancelReminder(gameId: Int) {
         viewModelScope.launch {
             try {
-                reminderManager.cancel(gameId)
-                val refreshed = reminderManager.loadAll()
-                val duplicates = reminderManager.findDuplicateGameReminders(refreshed)
-                _uiState.value = _uiState.value.copy(
-                    upcomingReminders = refreshed,
-                    duplicateCount = duplicates.size,
-                    confirmationMessage = "Reminder cancelled"
-                )
+                val (refreshed, duplicates) = withContext(Dispatchers.IO) {
+                    reminderManager.cancel(gameId)
+                    val all = reminderManager.loadAll()
+                    all to reminderManager.findDuplicateGameReminders(all)
+                }
+                _uiState.update {
+                    it.copy(
+                        upcomingReminders = refreshed,
+                        duplicateCount = duplicates.size,
+                        confirmationMessage = "Reminder cancelled",
+                        errorMessage = null
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                _uiState.value = _uiState.value.copy(
-                    errorMessage = e.message ?: "Could not cancel reminder"
-                )
+                _uiState.update {
+                    it.copy(
+                        errorMessage = e.message ?: "Could not cancel reminder"
+                    )
+                }
             }
         }
     }
@@ -145,14 +232,21 @@ class PlayReminderViewModel(
      * Clears transient status banners.
      */
     fun clearMessages() {
-        _uiState.value = _uiState.value.copy(
-            confirmationMessage = null,
-            errorMessage = null
-        )
+        _uiState.update {
+            it.copy(
+                confirmationMessage = null,
+                errorMessage = null
+            )
+        }
     }
 
     companion object {
         private const val SAVE_DEBOUNCE_MS = 200L
         private const val MAX_NOTE_LENGTH = 160
+
+        private const val KEY_GAME_ID = "reminder_active_game_id"
+        private const val KEY_GAME_TITLE = "reminder_active_game_title"
+        private const val KEY_DRAFT_NOTE = "reminder_draft_note"
+        private const val KEY_SELECTED_PRESET = "reminder_selected_preset"
     }
 }

@@ -4,7 +4,6 @@ import android.app.AlarmManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
-import com.example.playverse.MainActivity
 import java.io.File
 
 /**
@@ -31,40 +30,41 @@ enum class ReminderPreset(val label: String, val offsetMs: Long) {
 /**
  * Manages scheduling, cancelling, and persisting local play-later game reminders.
  */
-class PlayReminderManager(
-    private val context: Context
-) {
-    private val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
-    private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-    private val cacheFile = File(context.filesDir, CACHE_FILE_NAME)
+class PlayReminderManager(context: Context) {
+    private val appContext = context.applicationContext
+    private val alarmManager = appContext.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+    private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val cacheFile = File(appContext.filesDir, CACHE_FILE_NAME)
+    private val storageLock = Any()
 
     /**
-     * Schedules an alarm-backed notification reminder and writes the latest reminder snapshot
+     * Schedules an alarm-backed broadcast reminder and writes the latest reminder snapshot
      * to local storage.
      */
     fun schedule(reminder: PlayReminder): Boolean {
-        val launchIntent = Intent(context, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            putExtra(EXTRA_GAME_ID, reminder.gameId)
-            putExtra(EXTRA_GAME_TITLE, reminder.gameTitle)
-            putExtra(EXTRA_REMINDER_NOTE, reminder.note)
-        }
+        val receiverIntent = buildReminderIntent(
+            gameId = reminder.gameId,
+            gameTitle = reminder.gameTitle,
+            note = reminder.note
+        )
 
-        val pendingIntent = PendingIntent.getActivity(
-            context,
+        val pendingIntent = PendingIntent.getBroadcast(
+            appContext,
             reminder.gameId,
-            launchIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT
+            receiverIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        alarmManager.set(
-            AlarmManager.RTC_WAKEUP,
-            reminder.triggerAtMs,
-            pendingIntent
-        )
+        synchronized(storageLock) {
+            alarmManager.set(
+                AlarmManager.RTC_WAKEUP,
+                reminder.triggerAtMs,
+                pendingIntent
+            )
 
-        val updated = loadAll().filterNot { it.gameId == reminder.gameId } + reminder
-        persistReminders(updated)
+            val updated = loadAllLocked().filterNot { it.gameId == reminder.gameId } + reminder
+            persistReminders(updated)
+        }
         return true
     }
 
@@ -72,38 +72,59 @@ class PlayReminderManager(
      * Cancels an existing reminder for [gameId] and updates local storage.
      */
     fun cancel(gameId: Int) {
-        val launchIntent = Intent(context, MainActivity::class.java)
-        val pendingIntent = PendingIntent.getActivity(
-            context,
-            gameId,
-            launchIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT
-        )
-        alarmManager.cancel(pendingIntent)
-        pendingIntent.cancel()
+        synchronized(storageLock) {
+            val pendingIntent = PendingIntent.getBroadcast(
+                appContext,
+                gameId,
+                buildReminderIntent(gameId),
+                PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+            )
+            if (pendingIntent != null) {
+                alarmManager.cancel(pendingIntent)
+                pendingIntent.cancel()
+            }
 
-        val remaining = loadAll().filterNot { it.gameId == gameId }
-        persistReminders(remaining)
+            val remaining = loadAllLocked().filterNot { it.gameId == gameId }
+            persistReminders(remaining)
+        }
     }
 
     /**
      * Loads all saved reminders from the local cache file, sorted by trigger time.
      */
     fun loadAll(): List<PlayReminder> {
-        if (!cacheFile.exists()) return emptyList()
-        return cacheFile.readLines()
-            .filter { it.isNotBlank() }
-            .mapNotNull(::decodeLine)
-            .sortedBy { it.triggerAtMs }
+        synchronized(storageLock) {
+            return loadAllLocked()
+        }
     }
 
     /**
      * Finds reminders that share the same game ID in a given snapshot.
      */
     fun findDuplicateGameReminders(reminders: List<PlayReminder>): List<PlayReminder> {
-        return reminders.filter { candidate ->
-            reminders.count { other -> other.gameId == candidate.gameId } > 1
+        val counts = reminders.groupingBy { it.gameId }.eachCount()
+        return reminders.filter { counts.getValue(it.gameId) > 1 }
+    }
+
+    private fun buildReminderIntent(
+        gameId: Int,
+        gameTitle: String? = null,
+        note: String? = null
+    ): Intent {
+        return Intent(appContext, PlayReminderReceiver::class.java).apply {
+            action = ACTION_PLAY_REMINDER
+            putExtra(EXTRA_GAME_ID, gameId)
+            gameTitle?.let { putExtra(EXTRA_GAME_TITLE, it) }
+            note?.let { putExtra(EXTRA_REMINDER_NOTE, it) }
         }
+    }
+
+    private fun loadAllLocked(): List<PlayReminder> {
+        if (!cacheFile.exists()) return emptyList()
+        return cacheFile.readLines()
+            .filter { it.isNotBlank() }
+            .mapNotNull(::decodeLine)
+            .sortedBy { it.triggerAtMs }
     }
 
     /**
@@ -115,12 +136,19 @@ class PlayReminderManager(
         prefs.edit()
             .putString(KEY_LAST_UPDATED_SNAPSHOT, encoded)
             .putInt(KEY_REMINDER_COUNT, reminders.size)
-            .commit()
+            .apply()
+    }
+
+    private fun sanitizeField(value: String): String {
+        return value
+            .replace("|", " ")
+            .replace("\r", " ")
+            .replace("\n", " ")
     }
 
     private fun encodeLine(reminder: PlayReminder): String {
-        val safeTitle = reminder.gameTitle.replace("|", " ").replace("\n", " ")
-        val safeNote = reminder.note.replace("|", " ").replace("\n", " ")
+        val safeTitle = sanitizeField(reminder.gameTitle)
+        val safeNote = sanitizeField(reminder.note)
         return listOf(
             reminder.gameId.toString(),
             safeTitle,
@@ -151,6 +179,7 @@ class PlayReminderManager(
         private const val KEY_LAST_UPDATED_SNAPSHOT = "last_updated_snapshot"
         private const val KEY_REMINDER_COUNT = "reminder_count"
 
+        const val ACTION_PLAY_REMINDER = "com.example.playverse.action.PLAY_REMINDER"
         const val EXTRA_GAME_ID = "extra_reminder_game_id"
         const val EXTRA_GAME_TITLE = "extra_reminder_game_title"
         const val EXTRA_REMINDER_NOTE = "extra_reminder_note"
