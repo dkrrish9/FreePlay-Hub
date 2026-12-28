@@ -3,13 +3,19 @@ package com.example.playverse.session
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.playverse.data.model.Game
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
 data class GenrePlaytimeShare(
@@ -35,64 +41,194 @@ class PlaySessionViewModel(
     private val _uiState = MutableStateFlow(SessionUiState())
     val uiState: StateFlow<SessionUiState> = _uiState.asStateFlow()
 
+    private val sessionMutex = Mutex()
     private var tickerJob: Job? = null
+    private var refreshJob: Job? = null
 
     init {
-        refreshSummary()
+        viewModelScope.launch {
+            try {
+                sessionMutex.withLock {
+                    val snapshot = tracker.activeSessionSnapshot()
+                    if (snapshot != null) {
+                        _uiState.update {
+                            it.copy(
+                                activeGameTitle = snapshot.gameTitle,
+                                isPaused = snapshot.isPaused,
+                                elapsedSeconds = snapshot.elapsedSeconds
+                            )
+                        }
+                        if (!snapshot.isPaused) {
+                            startTicker()
+                        }
+                    }
+                }
+                refreshSummaryInternal()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _uiState.update { it.copy(errorMessage = e.message) }
+            }
+        }
     }
 
     fun onGameLaunched(game: Game) {
-        tracker.startSession(game)
-        _uiState.update {
-            it.copy(
-                activeGameTitle = game.title,
-                isPaused = false,
-                elapsedSeconds = 0L,
-                errorMessage = null
-            )
+        tickerJob?.cancel()
+        viewModelScope.launch {
+            try {
+                sessionMutex.withLock {
+                    tickerJob?.cancel()
+                    val previous = withContext(Dispatchers.IO) {
+                        tracker.startSession(game)
+                    }
+                    _uiState.update {
+                        it.copy(
+                            activeGameTitle = game.title,
+                            isPaused = false,
+                            elapsedSeconds = tracker.currentElapsedSeconds(),
+                            errorMessage = null
+                        )
+                    }
+                    startTicker()
+                    if (previous != null) {
+                        refreshJob?.cancel()
+                        refreshSummaryInternal()
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val snapshot = tracker.activeSessionSnapshot()
+                _uiState.update {
+                    it.copy(
+                        activeGameTitle = snapshot?.gameTitle,
+                        isPaused = snapshot?.isPaused ?: false,
+                        elapsedSeconds = snapshot?.elapsedSeconds ?: 0L,
+                        errorMessage = e.message
+                    )
+                }
+                if (snapshot != null && !snapshot.isPaused) {
+                    startTicker()
+                }
+            }
         }
-        startTicker()
     }
 
     fun onPauseClicked() {
-        tracker.pauseSession()
         tickerJob?.cancel()
-        _uiState.update {
-            it.copy(
-                isPaused = true,
-                elapsedSeconds = tracker.currentElapsedSeconds()
-            )
+        viewModelScope.launch {
+            sessionMutex.withLock {
+                tickerJob?.cancel()
+                val snapshot = tracker.activeSessionSnapshot()
+                if (snapshot == null) {
+                    _uiState.update {
+                        it.copy(
+                            activeGameTitle = null,
+                            isPaused = false,
+                            elapsedSeconds = 0L
+                        )
+                    }
+                    return@withLock
+                }
+                tracker.pauseSession()
+                _uiState.update {
+                    it.copy(
+                        activeGameTitle = snapshot.gameTitle,
+                        isPaused = true,
+                        elapsedSeconds = tracker.currentElapsedSeconds()
+                    )
+                }
+            }
         }
     }
 
     fun onResumeClicked() {
-        tracker.resumeSession()
-        _uiState.update { it.copy(isPaused = false) }
-        startTicker()
+        viewModelScope.launch {
+            sessionMutex.withLock {
+                val snapshot = tracker.activeSessionSnapshot()
+                if (snapshot == null) {
+                    _uiState.update {
+                        it.copy(
+                            activeGameTitle = null,
+                            isPaused = false,
+                            elapsedSeconds = 0L
+                        )
+                    }
+                    return@withLock
+                }
+                tracker.resumeSession()
+                _uiState.update {
+                    it.copy(
+                        activeGameTitle = snapshot.gameTitle,
+                        isPaused = false,
+                        elapsedSeconds = tracker.currentElapsedSeconds()
+                    )
+                }
+                startTicker()
+            }
+        }
     }
 
     fun onEndSessionClicked() {
         tickerJob?.cancel()
-        tracker.stopSession()
-        _uiState.update {
-            it.copy(
-                activeGameTitle = null,
-                isPaused = false,
-                elapsedSeconds = 0L
-            )
+        viewModelScope.launch {
+            try {
+                sessionMutex.withLock {
+                    tickerJob?.cancel()
+                    try {
+                        withContext(Dispatchers.IO) {
+                            tracker.stopSession()
+                        }
+                    } finally {
+                        val snapshot = tracker.activeSessionSnapshot()
+                        _uiState.update {
+                            it.copy(
+                                activeGameTitle = snapshot?.gameTitle,
+                                isPaused = snapshot?.isPaused ?: false,
+                                elapsedSeconds = snapshot?.elapsedSeconds ?: 0L
+                            )
+                        }
+                    }
+                    refreshJob?.cancel()
+                    refreshSummaryInternal()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _uiState.update { it.copy(errorMessage = e.message) }
+            }
         }
-        refreshSummary()
     }
 
     private fun startTicker() {
         tickerJob?.cancel()
         tickerJob = viewModelScope.launch {
-            while (true) {
+            while (isActive) {
                 try {
                     delay(1_000L)
-                    _uiState.update { state ->
-                        state.copy(elapsedSeconds = tracker.currentElapsedSeconds())
+                    val snapshot = tracker.activeSessionSnapshot()
+                    if (snapshot == null) {
+                        _uiState.update {
+                            it.copy(
+                                activeGameTitle = null,
+                                isPaused = false,
+                                elapsedSeconds = 0L
+                            )
+                        }
+                        break
                     }
+                    _uiState.update { state ->
+                        state.copy(
+                            activeGameTitle = snapshot.gameTitle,
+                            isPaused = snapshot.isPaused,
+                            elapsedSeconds = snapshot.elapsedSeconds
+                        )
+                    }
+                    if (snapshot.isPaused) {
+                        break
+                    }
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     _uiState.update { it.copy(errorMessage = e.message) }
                 }
@@ -101,21 +237,23 @@ class PlaySessionViewModel(
     }
 
     fun refreshSummary() {
-        val history = tracker.loadHistory()
-        val streak = tracker.computeCurrentStreakDays()
-        val shares = if (history.isEmpty()) {
-            emptyList()
-        } else {
-            val totalSeconds = history.sumOf { it.durationSeconds }
-            history.groupBy { it.genre }.map { (genre, items) ->
-                val genreSeconds = items.sumOf { it.durationSeconds }
-                val percent = ((genreSeconds.toDouble() / totalSeconds.toDouble()) * 100.0).roundToInt()
-                GenrePlaytimeShare(
-                    genre = genre,
-                    totalSeconds = genreSeconds,
-                    sharePercent = percent
-                )
-            }.sortedByDescending { it.totalSeconds }
+        refreshJob?.cancel()
+        refreshJob = viewModelScope.launch {
+            try {
+                refreshSummaryInternal()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _uiState.update { it.copy(errorMessage = e.message) }
+            }
+        }
+    }
+
+    private suspend fun refreshSummaryInternal() {
+        val (history, streak, shares) = withContext(Dispatchers.IO) {
+            val loadedHistory = tracker.loadHistory()
+            val currentStreak = tracker.computeCurrentStreakDays()
+            Triple(loadedHistory, currentStreak, computeGenreShares(loadedHistory))
         }
 
         _uiState.update {
@@ -125,5 +263,20 @@ class PlaySessionViewModel(
                 genreShares = shares
             )
         }
+    }
+
+    private fun computeGenreShares(history: List<PlaySessionRecord>): List<GenrePlaytimeShare> {
+        val totalSeconds = history.sumOf { it.durationSeconds }
+        if (totalSeconds <= 0L) return emptyList()
+        return history.groupBy { it.genre }.map { (genre, items) ->
+            val genreSeconds = items.sumOf { it.durationSeconds }
+            val percent = ((genreSeconds.toDouble() / totalSeconds.toDouble()) * 100.0)
+                .roundToInt()
+            GenrePlaytimeShare(
+                genre = genre,
+                totalSeconds = genreSeconds,
+                sharePercent = percent
+            )
+        }.sortedByDescending { it.totalSeconds }
     }
 }
