@@ -63,7 +63,7 @@ class PlaySessionViewModel(
                         }
                     }
                 }
-                refreshSummaryInternal()
+                refreshSummary()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -75,41 +75,49 @@ class PlaySessionViewModel(
     fun onGameLaunched(game: Game) {
         tickerJob?.cancel()
         viewModelScope.launch {
-            try {
+            val launched = try {
                 sessionMutex.withLock {
                     tickerJob?.cancel()
-                    val previous = withContext(Dispatchers.IO) {
-                        tracker.startSession(game)
-                    }
-                    _uiState.update {
-                        it.copy(
-                            activeGameTitle = game.title,
-                            isPaused = false,
-                            elapsedSeconds = tracker.currentElapsedSeconds(),
-                            errorMessage = null
-                        )
-                    }
-                    startTicker()
-                    if (previous != null) {
-                        refreshJob?.cancel()
-                        refreshSummaryInternal()
+                    try {
+                        withContext(Dispatchers.IO) {
+                            tracker.startSession(game)
+                        }
+                        _uiState.update {
+                            it.copy(
+                                activeGameTitle = game.title,
+                                isPaused = false,
+                                elapsedSeconds = tracker.currentElapsedSeconds(),
+                                errorMessage = null
+                            )
+                        }
+                        startTicker()
+                        true
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        val snapshot = tracker.activeSessionSnapshot()
+                        _uiState.update {
+                            it.copy(
+                                activeGameTitle = snapshot?.gameTitle,
+                                isPaused = snapshot?.isPaused ?: false,
+                                elapsedSeconds = snapshot?.elapsedSeconds ?: 0L,
+                                errorMessage = e.message
+                            )
+                        }
+                        if (snapshot != null && !snapshot.isPaused) {
+                            startTicker()
+                        }
+                        false
                     }
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                val snapshot = tracker.activeSessionSnapshot()
-                _uiState.update {
-                    it.copy(
-                        activeGameTitle = snapshot?.gameTitle,
-                        isPaused = snapshot?.isPaused ?: false,
-                        elapsedSeconds = snapshot?.elapsedSeconds ?: 0L,
-                        errorMessage = e.message
-                    )
-                }
-                if (snapshot != null && !snapshot.isPaused) {
-                    startTicker()
-                }
+                _uiState.update { it.copy(errorMessage = e.message) }
+                false
+            }
+            if (launched) {
+                refreshSummary()
             }
         }
     }
@@ -172,30 +180,49 @@ class PlaySessionViewModel(
     fun onEndSessionClicked() {
         tickerJob?.cancel()
         viewModelScope.launch {
-            try {
+            val stopped = try {
                 sessionMutex.withLock {
                     tickerJob?.cancel()
                     try {
                         withContext(Dispatchers.IO) {
                             tracker.stopSession()
                         }
-                    } finally {
                         val snapshot = tracker.activeSessionSnapshot()
                         _uiState.update {
                             it.copy(
                                 activeGameTitle = snapshot?.gameTitle,
                                 isPaused = snapshot?.isPaused ?: false,
-                                elapsedSeconds = snapshot?.elapsedSeconds ?: 0L
+                                elapsedSeconds = snapshot?.elapsedSeconds ?: 0L,
+                                errorMessage = null
                             )
                         }
+                        true
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        val snapshot = tracker.activeSessionSnapshot()
+                        _uiState.update {
+                            it.copy(
+                                activeGameTitle = snapshot?.gameTitle,
+                                isPaused = snapshot?.isPaused ?: false,
+                                elapsedSeconds = snapshot?.elapsedSeconds ?: 0L,
+                                errorMessage = e.message
+                            )
+                        }
+                        if (snapshot != null && !snapshot.isPaused) {
+                            startTicker()
+                        }
+                        false
                     }
-                    refreshJob?.cancel()
-                    refreshSummaryInternal()
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 _uiState.update { it.copy(errorMessage = e.message) }
+                false
+            }
+            if (stopped) {
+                refreshSummary()
             }
         }
     }

@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.os.SystemClock
+import android.provider.Settings
 import androidx.core.content.ContextCompat
 import com.example.playverse.data.model.Game
 import com.google.gson.Gson
@@ -47,6 +48,7 @@ class PlaySessionTracker private constructor(
     private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val historyFile = File(appContext.filesDir, HISTORY_FILE_NAME)
 
+    private val lifecycleLock = Any()
     private val stateLock = Any()
     private val historyLock = Any()
     private val prefsLock = Any()
@@ -72,11 +74,17 @@ class PlaySessionTracker private constructor(
         }
     }
 
-    fun startSession(game: Game): PlaySessionRecord? {
+    fun startSession(game: Game): PlaySessionRecord? = synchronized(lifecycleLock) {
         val nowMs = System.currentTimeMillis()
         val nowRealtimeMs = SystemClock.elapsedRealtime()
         val previousRecord = synchronized(stateLock) {
-            val previous = finishActiveSessionLocked(nowRealtimeMs)
+            snapshotActiveSessionRecordLocked(nowRealtimeMs)
+        }
+        if (previousRecord != null) {
+            appendRecord(previousRecord)
+        }
+
+        synchronized(stateLock) {
             activeSession = ActiveSession(
                 gameId = game.id,
                 gameTitle = game.title,
@@ -88,14 +96,10 @@ class PlaySessionTracker private constructor(
             isPaused = false
             registerScreenReceiverLocked()
             persistActiveSessionLocked()
-            previous
         }
 
         recordPlayedDay(nowMs)
-        if (previousRecord != null) {
-            appendRecord(previousRecord)
-        }
-        return previousRecord
+        previousRecord
     }
 
     fun pauseSession() {
@@ -131,27 +135,23 @@ class PlaySessionTracker private constructor(
         )
     }
 
-    fun stopSession(): PlaySessionRecord? {
+    fun stopSession(): PlaySessionRecord? = synchronized(lifecycleLock) {
         val nowRealtimeMs = SystemClock.elapsedRealtime()
         val record = synchronized(stateLock) {
-            finishActiveSessionLocked(nowRealtimeMs)
+            snapshotActiveSessionRecordLocked(nowRealtimeMs)
         } ?: return null
 
         appendRecord(record)
-        return record
+
+        synchronized(stateLock) {
+            finishActiveSessionLocked()
+        }
+        record
     }
 
     fun loadHistory(): List<PlaySessionRecord> = synchronized(historyLock) {
-        loadHistoryLocked()
-    }
-
-    private fun loadHistoryLocked(): List<PlaySessionRecord> {
-        if (!historyFile.exists()) return emptyList()
-        return try {
-            val json = historyFile.readText()
-            if (json.isBlank()) return emptyList()
-            val listType = object : TypeToken<List<PlaySessionRecord>>() {}.type
-            gson.fromJson<List<PlaySessionRecord>>(json, listType) ?: emptyList()
+        try {
+            readHistoryLocked()
         } catch (_: JsonParseException) {
             emptyList()
         } catch (_: IOException) {
@@ -159,9 +159,17 @@ class PlaySessionTracker private constructor(
         }
     }
 
+    private fun readHistoryLocked(): List<PlaySessionRecord> {
+        if (!historyFile.exists()) return emptyList()
+        val json = historyFile.readText()
+        if (json.isBlank()) return emptyList()
+        val listType = object : TypeToken<List<PlaySessionRecord>>() {}.type
+        return gson.fromJson<List<PlaySessionRecord>>(json, listType) ?: emptyList()
+    }
+
     private fun appendRecord(record: PlaySessionRecord) {
         synchronized(historyLock) {
-            val updated = loadHistoryLocked().toMutableList().apply {
+            val updated = readHistoryLocked().toMutableList().apply {
                 add(0, record)
             }
             writeHistoryAtomicallyLocked(updated)
@@ -203,7 +211,7 @@ class PlaySessionTracker private constructor(
             } catch (_: Exception) {
                 null
             }
-        }.distinct().sortedDescending()
+        }.filter { it <= todayDay }.distinct().sortedDescending()
         if (sortedDays.isEmpty() || todayDay - sortedDays.first() > 1L) return 0
 
         var streak = 1
@@ -229,11 +237,9 @@ class PlaySessionTracker private constructor(
         return (accumulatedMs + currentSpanMs).coerceAtLeast(0L)
     }
 
-    private fun finishActiveSessionLocked(nowRealtimeMs: Long): PlaySessionRecord? {
+    private fun snapshotActiveSessionRecordLocked(nowRealtimeMs: Long): PlaySessionRecord? {
         val session = activeSession ?: return null
-        unregisterScreenReceiverLocked()
-
-        val record = PlaySessionRecord(
+        return PlaySessionRecord(
             sessionId = UUID.randomUUID().toString(),
             gameId = session.gameId,
             gameTitle = session.gameTitle,
@@ -241,15 +247,16 @@ class PlaySessionTracker private constructor(
             startedAtEpochMs = sessionStartedAtEpochMs,
             durationSeconds = currentElapsedMsLocked(nowRealtimeMs) / 1_000L
         )
+    }
 
+    private fun finishActiveSessionLocked() {
+        unregisterScreenReceiverLocked()
         activeSession = null
         sessionStartedAtEpochMs = 0L
         activeSpanStartRealtimeMs = 0L
         accumulatedMs = 0L
         isPaused = false
         clearActiveSessionLocked()
-
-        return record
     }
 
     private fun registerScreenReceiverLocked() {
@@ -292,6 +299,7 @@ class PlaySessionTracker private constructor(
 
     private fun persistActiveSessionLocked() {
         val session = activeSession ?: return
+        val bootCount = currentBootCount() ?: BOOT_COUNT_UNAVAILABLE
         synchronized(prefsLock) {
             prefs.edit()
                 .putInt(KEY_ACTIVE_GAME_ID, session.gameId)
@@ -301,6 +309,7 @@ class PlaySessionTracker private constructor(
                 .putLong(KEY_SPAN_START_REALTIME_MS, activeSpanStartRealtimeMs)
                 .putLong(KEY_ACCUMULATED_MS, accumulatedMs)
                 .putBoolean(KEY_IS_PAUSED, isPaused)
+                .putInt(KEY_BOOT_COUNT, bootCount)
                 .apply()
         }
     }
@@ -315,7 +324,18 @@ class PlaySessionTracker private constructor(
                 .remove(KEY_SPAN_START_REALTIME_MS)
                 .remove(KEY_ACCUMULATED_MS)
                 .remove(KEY_IS_PAUSED)
+                .remove(KEY_BOOT_COUNT)
                 .apply()
+        }
+    }
+
+    private fun currentBootCount(): Int? {
+        return try {
+            Settings.Global.getInt(appContext.contentResolver, Settings.Global.BOOT_COUNT)
+        } catch (_: Settings.SettingNotFoundException) {
+            null
+        } catch (_: SecurityException) {
+            null
         }
     }
 
@@ -342,12 +362,19 @@ class PlaySessionTracker private constructor(
             accumulatedMs = prefs.getLong(KEY_ACCUMULATED_MS, 0L).coerceAtLeast(0L)
             val savedIsPaused = prefs.getBoolean(KEY_IS_PAUSED, false)
             val savedSpanStartRealtimeMs = prefs.getLong(KEY_SPAN_START_REALTIME_MS, -1L)
+            val savedBootCount = prefs.getInt(KEY_BOOT_COUNT, BOOT_COUNT_UNAVAILABLE)
+            val nowBootCount = currentBootCount()
             val nowRealtimeMs = SystemClock.elapsedRealtime()
+            val isSameBoot = if (savedBootCount != BOOT_COUNT_UNAVAILABLE && nowBootCount != null) {
+                savedBootCount == nowBootCount && savedSpanStartRealtimeMs in 0..nowRealtimeMs
+            } else {
+                savedSpanStartRealtimeMs in 0..nowRealtimeMs
+            }
 
             if (savedIsPaused) {
                 activeSpanStartRealtimeMs = 0L
                 isPaused = true
-            } else if (savedSpanStartRealtimeMs in 0..nowRealtimeMs) {
+            } else if (isSameBoot) {
                 activeSpanStartRealtimeMs = savedSpanStartRealtimeMs
                 isPaused = false
                 registerScreenReceiverLocked()
@@ -370,6 +397,8 @@ class PlaySessionTracker private constructor(
         private const val KEY_SPAN_START_REALTIME_MS = "active_span_start_realtime_ms"
         private const val KEY_ACCUMULATED_MS = "active_accumulated_ms"
         private const val KEY_IS_PAUSED = "active_is_paused"
+        private const val KEY_BOOT_COUNT = "active_boot_count"
+        private const val BOOT_COUNT_UNAVAILABLE = -1
         private const val HISTORY_FILE_NAME = "play_sessions.json"
         private const val MILLIS_PER_DAY = 86_400_000L
 
