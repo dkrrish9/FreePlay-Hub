@@ -1,5 +1,6 @@
 package com.example.playverse.recommendations
 
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.playverse.data.model.Game
@@ -26,28 +27,32 @@ data class RecommendationUiState(
 
 class RecommendationViewModel(
     private val store: RecommendationStore,
-    private val engine: RecommendationEngine = RecommendationEngine()
+    private val engine: RecommendationEngine = RecommendationEngine(),
+    private val savedStateHandle: SavedStateHandle = SavedStateHandle()
 ) : ViewModel() {
 
-    private val _uiState = MutableStateFlow(RecommendationUiState())
+    private var filter: RecommendationFilter = restoreFilter(savedStateHandle)
+    private val _uiState = MutableStateFlow(RecommendationUiState(filter = filter))
     val uiState: StateFlow<RecommendationUiState> = _uiState.asStateFlow()
 
     private val stateMutex = Mutex()
     private var catalog: List<Game> = emptyList()
     private var favorites: List<Game> = emptyList()
     private var feedbackByGameId: Map<Int, GameFeedbackEntry> = emptyMap()
-    private var filter: RecommendationFilter = RecommendationFilter()
     private var refreshJob: Job? = null
+    @Volatile
+    private var lastRefreshError: String? = null
 
     init {
         viewModelScope.launch {
             val loaded = try {
-                val entries = withContext(Dispatchers.IO) {
-                    store.loadAll()
-                }
-                val map = entries.associateBy { it.gameId }
                 stateMutex.withLock {
+                    val entries = withContext(Dispatchers.IO) {
+                        store.loadAll()
+                    }
+                    val map = entries.associateBy { it.gameId }
                     feedbackByGameId = map
+                    lastRefreshError = null
                     _uiState.update {
                         it.copy(
                             feedbackByGameId = map,
@@ -59,6 +64,7 @@ class RecommendationViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                lastRefreshError = null
                 _uiState.update { it.copy(errorMessage = e.message) }
                 false
             }
@@ -69,16 +75,19 @@ class RecommendationViewModel(
     }
 
     fun setCatalog(games: List<Game>, favorites: List<Game> = emptyList()) {
+        val catalogCopy = games.toList()
+        val favoritesCopy = favorites.toList()
         viewModelScope.launch {
             try {
                 stateMutex.withLock {
-                    catalog = games
-                    this@RecommendationViewModel.favorites = favorites
+                    catalog = catalogCopy
+                    this@RecommendationViewModel.favorites = favoritesCopy
                 }
                 refreshRecommendations()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                lastRefreshError = null
                 _uiState.update { it.copy(errorMessage = e.message) }
             }
         }
@@ -101,6 +110,7 @@ class RecommendationViewModel(
                     }
                     val map = entries.associateBy { it.gameId }
                     feedbackByGameId = map
+                    lastRefreshError = null
                     _uiState.update {
                         it.copy(
                             feedbackByGameId = map,
@@ -112,6 +122,7 @@ class RecommendationViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                lastRefreshError = null
                 _uiState.update { it.copy(errorMessage = e.message) }
                 false
             }
@@ -130,6 +141,7 @@ class RecommendationViewModel(
                     }
                     val map = entries.associateBy { it.gameId }
                     feedbackByGameId = map
+                    lastRefreshError = null
                     _uiState.update {
                         it.copy(
                             feedbackByGameId = map,
@@ -141,6 +153,7 @@ class RecommendationViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                lastRefreshError = null
                 _uiState.update { it.copy(errorMessage = e.message) }
                 false
             }
@@ -156,12 +169,14 @@ class RecommendationViewModel(
                 stateMutex.withLock {
                     val nextFilter = transform(filter)
                     filter = nextFilter
+                    persistFilter(nextFilter)
                     _uiState.update { it.copy(filter = nextFilter) }
                 }
                 refreshRecommendations()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                lastRefreshError = null
                 _uiState.update { it.copy(errorMessage = e.message) }
             }
         }
@@ -175,6 +190,7 @@ class RecommendationViewModel(
                         store.clearAll()
                     }
                     feedbackByGameId = emptyMap()
+                    lastRefreshError = null
                     _uiState.update {
                         it.copy(
                             feedbackByGameId = emptyMap(),
@@ -186,6 +202,7 @@ class RecommendationViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                lastRefreshError = null
                 _uiState.update { it.copy(errorMessage = e.message) }
                 false
             }
@@ -221,19 +238,29 @@ class RecommendationViewModel(
                     )
                     builtProfile to scored
                 }
+                val previousRefreshError = lastRefreshError
+                lastRefreshError = null
                 _uiState.update {
+                    val nextError = if (
+                        previousRefreshError != null && it.errorMessage == previousRefreshError
+                    ) {
+                        null
+                    } else {
+                        it.errorMessage
+                    }
                     it.copy(
                         recommendations = ranked,
                         tasteProfile = profile,
                         filter = filterSnap,
                         feedbackByGameId = feedbackSnap,
                         isLoading = false,
-                        errorMessage = null
+                        errorMessage = nextError
                     )
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                lastRefreshError = e.message
                 _uiState.update {
                     it.copy(
                         isLoading = false,
@@ -244,10 +271,40 @@ class RecommendationViewModel(
         }
     }
 
+    private fun restoreFilter(handle: SavedStateHandle): RecommendationFilter {
+        val defaults = RecommendationFilter()
+        val preferredPlatform = handle.get<String>(KEY_PREFERRED_PLATFORM)
+        val excludedGenres = handle.get<ArrayList<String>>(KEY_EXCLUDED_GENRES)?.toSet()
+            ?: defaults.excludedGenres
+        val excludeAlreadyRated = handle.get<Boolean>(KEY_EXCLUDE_ALREADY_RATED)
+            ?: defaults.excludeAlreadyRated
+        val maxResults = handle.get<Int>(KEY_MAX_RESULTS) ?: defaults.maxResults
+        return RecommendationFilter(
+            preferredPlatform = preferredPlatform,
+            excludedGenres = excludedGenres,
+            excludeAlreadyRated = excludeAlreadyRated,
+            maxResults = maxResults
+        )
+    }
+
+    private fun persistFilter(nextFilter: RecommendationFilter) {
+        savedStateHandle[KEY_PREFERRED_PLATFORM] = nextFilter.preferredPlatform
+        savedStateHandle[KEY_EXCLUDED_GENRES] = ArrayList(nextFilter.excludedGenres)
+        savedStateHandle[KEY_EXCLUDE_ALREADY_RATED] = nextFilter.excludeAlreadyRated
+        savedStateHandle[KEY_MAX_RESULTS] = nextFilter.maxResults
+    }
+
     private data class Snapshot(
         val catalog: List<Game>,
         val favorites: List<Game>,
         val feedbackByGameId: Map<Int, GameFeedbackEntry>,
         val filter: RecommendationFilter
     )
+
+    companion object {
+        private const val KEY_PREFERRED_PLATFORM = "rec_filter_preferred_platform"
+        private const val KEY_EXCLUDED_GENRES = "rec_filter_excluded_genres"
+        private const val KEY_EXCLUDE_ALREADY_RATED = "rec_filter_exclude_already_rated"
+        private const val KEY_MAX_RESULTS = "rec_filter_max_results"
+    }
 }

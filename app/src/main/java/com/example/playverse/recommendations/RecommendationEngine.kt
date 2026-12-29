@@ -71,6 +71,10 @@ class RecommendationEngine {
             .map { normalizeKey(it) }
             .filter { it.isNotEmpty() }
             .toSet()
+        val dateParser = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply {
+            timeZone = TimeZone.getTimeZone("UTC")
+            isLenient = false
+        }
 
         return catalog
             .asSequence()
@@ -93,7 +97,7 @@ class RecommendationEngine {
                 }
                 true
             }
-            .map { game -> scoreGame(game, profile, nowMs) }
+            .map { game -> scoreGame(game, profile, nowMs, dateParser) }
             .sortedWith(
                 compareByDescending<ScoredRecommendation> { it.score }
                     .thenBy { it.game.title.lowercase(Locale.US) }
@@ -106,7 +110,8 @@ class RecommendationEngine {
     private fun scoreGame(
         game: Game,
         profile: TasteProfile,
-        nowMs: Long
+        nowMs: Long,
+        dateParser: SimpleDateFormat
     ): ScoredRecommendation {
         val genreKey = normalizeKey(game.genre)
         val developerKey = normalizeKey(game.developer)
@@ -126,7 +131,7 @@ class RecommendationEngine {
             .mapNotNull { profile.platformWeights[it] }
             .maxOrNull() ?: 0.0
 
-        val recencyBonus = computeRecencyBonus(game.releaseDate, nowMs)
+        val recencyBonus = computeRecencyBonus(game.releaseDate, nowMs, dateParser)
 
         val rawScore = (genreAffinity * FACTOR_GENRE) +
             (platformAffinity * FACTOR_PLATFORM) +
@@ -164,15 +169,15 @@ class RecommendationEngine {
         )
     }
 
-    private fun computeRecencyBonus(releaseDate: String, nowMs: Long): Double {
+    private fun computeRecencyBonus(
+        releaseDate: String,
+        nowMs: Long,
+        dateParser: SimpleDateFormat
+    ): Double {
         val trimmed = releaseDate.trim()
         if (trimmed.isEmpty()) return 0.0
-        val parser = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply {
-            timeZone = TimeZone.getTimeZone("UTC")
-            isLenient = false
-        }
         val parsedMs = try {
-            parser.parse(trimmed)?.time ?: return 0.0
+            dateParser.parse(trimmed)?.time ?: return 0.0
         } catch (_: Exception) {
             return 0.0
         }

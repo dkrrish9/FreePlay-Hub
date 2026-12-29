@@ -26,7 +26,7 @@ class RecommendationStore private constructor(
     }
 
     fun upsertFeedback(entry: GameFeedbackEntry): List<GameFeedbackEntry> = synchronized(fileLock) {
-        val updated = readEntriesLocked()
+        val updated = readEntriesOrEmptyLocked()
             .filterNot { it.gameId == entry.gameId }
             .toMutableList()
             .apply {
@@ -37,7 +37,7 @@ class RecommendationStore private constructor(
     }
 
     fun removeFeedback(gameId: Int): List<GameFeedbackEntry> = synchronized(fileLock) {
-        val updated = readEntriesLocked().filterNot { it.gameId == gameId }
+        val updated = readEntriesOrEmptyLocked().filterNot { it.gameId == gameId }
         writeEntriesAtomicallyLocked(updated)
         updated
     }
@@ -46,6 +46,25 @@ class RecommendationStore private constructor(
         synchronized(fileLock) {
             writeEntriesAtomicallyLocked(emptyList())
         }
+    }
+
+    private fun readEntriesOrEmptyLocked(): List<GameFeedbackEntry> {
+        return try {
+            readEntriesLocked()
+        } catch (_: JsonParseException) {
+            backupCorruptFileLocked()
+            emptyList()
+        }
+    }
+
+    private fun backupCorruptFileLocked() {
+        if (!feedbackFile.exists()) return
+        val parent = feedbackFile.parentFile ?: appContext.filesDir
+        val backupFile = File(parent, "$FEEDBACK_FILE_NAME.corrupt")
+        if (backupFile.exists()) {
+            backupFile.delete()
+        }
+        feedbackFile.renameTo(backupFile)
     }
 
     private fun readEntriesLocked(): List<GameFeedbackEntry> {
